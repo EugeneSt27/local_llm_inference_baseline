@@ -1,0 +1,250 @@
+xformers
+mistral_common==1.6.0
+transformers==4.52.1
+vllm==0.8.5
+numpy==1.26.4
+
+# эта ячейка для разрешения конфликта pandas и numpy 1.26.4
+import numpy as np
+import asyncio
+import json
+import re
+import os
+from pydantic import BaseModel, Field
+from typing import List, Optional, Any
+from tqdm.asyncio import tqdm
+try:
+    import numpy.core.records as records
+    sys.modules['numpy.rec'] = records
+    sys.modules['numpy.core.records'] = records
+    np.rec = records
+except AttributeError:
+    pass
+import pandas as pd
+
+# рабочие настройки для nvidia
+'''
+python -m vllm.entrypoints.openai.api_server \
+  --model "/home/datalab/вашпутьдопапкис_моделью" \
+  --host 0.0.0.0 \
+  --port 5000 \
+  --served-model-name 'Qwen_Qwen3-8B' \
+  --max-num-seqs 256 \
+  --gpu-memory-utilization 0.85 \
+  --tensor-parallel-size 2 \
+  --max-model-len 4096
+'''
+
+# Инициализация клиента
+from openai import AsyncOpenAI
+vllm_api_base = "http://localhost:5000/v1"
+client = AsyncOpenAI(api_key="EMPTY", base_url=vllm_api_base) # клиент асинхронный чтобы параллельно запросы обрабатывать
+
+max_parallel_request = 120 # нужно подбирать и смотреть на скорость отклика.
+semaphore = asyncio.Semaphore(max_parallel_request)
+
+# pydantic модель вывода
+# колонки датасета который мы хотим получить на выходе
+class OutputLLM(BaseModel):
+
+    col1: bool = Field(description='Что должно быть в этой колонке')
+    col2: List[str] = Field(description='Что должно быть в этой колонке')
+    col3: bool = Field(description='Что должно быть в этой колонке')
+    col4: str = Field(description='Что должно быть в этой колонке')
+ 
+# на вход список доп столбцов pandas и столбец промта
+async def process_single_prompt(promt_value : str,
+                                extra_cols_names : str,
+                                *extra_values : str):
+    '''
+    Промт для LLM, обращение к клиенту
+    promt_value - текст который поступает на вход LLM
+    extra_cols_names - названия колонок из исходной таблицы
+    extra_values - значения колонок из исходной таблицы
+    '''
+    async with semaphore:
+        try:
+            json_schema = OutputLLM.model_json_schema()
+            response = await client.chat.completions.create(
+                model="Qwen_Qwen3-8B",
+                messages=[
+                    {
+                        "role": "system",
+                        "content":
+                        '''
+                        ТУТ ПИШЕМ СИСТЕМНЫЙ ПРОМТ
+
+                        '''
+                    },
+                    {
+                        "role": "user",
+                        "content": f'''
+                        Вот текст из датасета: {promt_value}.
+                        '''
+                    }
+                ],
+                max_tokens=300, # важный параметр!! если поставить слишком мало то он может не дописать json например
+                temperature=0.1, # если много галлюцинаций, то уменьшить, если всегда отвечает одинаково можно немного увеличить
+                extra_body={
+                    "guided_json": json_schema,
+                    "chat_template_kwargs": {"enable_thinking": False} # True включать не пробовал, требует больше токенов
+                }
+            )
+            content = response.choices[0].message.content
+            res_dict = {}
+            for name, val in zip(extra_cols_names, extra_values):
+                res_dict[name] = val
+            res_dict['content'] = content
+            res_dict['promt_column'] = promt_value # для того чтобы исходная колонка осталась в датасете после обработки
+            return res_dict
+        
+        except Exception as e:
+            res_dict = {}
+            for name, val in zip(extra_cols_names, extra_values):
+                res_dict[name] = val
+            
+            res_dict['content'] = None
+            res_dict['promt_column'] = None # для того чтобы исходная колонка осталась в датасете после обработки
+            
+            return res_dict
+
+def handle_llm_response(res_dict):
+    '''
+    Парсит ответ LLM и мэтчит с исходными колонками
+    '''
+    
+    raw_content = res_dict['content']
+    based_cols_dict = res_dict.copy()
+    del based_cols_dict['content']
+
+    if not raw_content or "error:" in str(raw_content).lower():
+
+        return {**based_cols_dict, 'error': 'llm_error', 'raw': str(raw_content)}, False
+    try:
+
+        clean_content = raw_content.strip().replace('\n', ' ').replace('\r', '')
+        match = re.search(r'(\{.*\})', clean_content)
+        
+        if match:
+            data = json.loads(match.group(1))
+            
+            final_result = {*based_cols_dict, *data}
+
+            return final_result, True
+        else:
+            based_cols_dict['error'] = 'no_json_pattern'
+            based_cols_dict['raw'] = str(raw_content)
+            return {**based_cols_dict, 'error': 'no_json_pattern', 'raw': raw_content}, False
+    except:
+        
+        return {**based_cols_dict, 'error': 'parse_error', 'raw': str(raw_content)}, False
+    
+    return based_cols_dict | {'error': 'unknown error'}, False
+    
+def save_batch_to_csv(results_list, file_path):
+    '''
+    Сохраняет список словарей в CSV файл в режиме дозаписи (append).
+    '''
+    if not results_list:
+        return
+
+    df_batch = pd.DataFrame(results_list)
+    file_exists = os.path.isfile(file_path)
+
+    df_batch.to_csv(
+        file_path,
+        mode='a',
+        index=False,
+        sep = '|',
+        header=not file_exists, # Пишем заголовок только если файла еще нет
+        encoding='utf-8-sig'
+        )
+
+'''
+ВАЖНЫЙ МОМЕНТ!
+
+Если хотите на вход llm скармливать несколько столбцов, то:
+
+в функции main_ckeckpointing нужно просто добавить еще promt_column :str после df
+Перечислить их в df_slice = df[[promt_column_1, promt_column_2, promt_column_3, *extra_columns]] и тп
+
+И их перечислить тут тоже:
+for _, row in df_slice.iterrows():
+tasks.append(process_single_prompt(
+row[promt_column_1],
+row[promt_column_2],
+row[promt_column_3],
+extra_columns,
+*(row[col] for col in extra_columns)))
+
+в функции process_single_prompt добавить на вход promt_column по аналогии с предыдущим шагом
+Добавить строки в json
+res_dict['x1'] = promt_value_1 res_dict['x2'] = promt_value_2
+и тд
+'''
+
+# as completed для чекпоинтов
+
+async def main_ckeckpointing(df, 
+                             promt_column :str,
+                             *extra_columns :str, 
+                             save_every: int = 500, # это значения по умолчанию 
+                             output_file : str = './data/results/results.csv', # это значения по умолчанию 
+                             bad_parsed_file : str = './data/results/not_parsed.csv'): # это значения по умолчанию
+    '''
+    df - пандас датафрейм с данными 
+    promt_column - столбец, который пойдет в обработку ллм
+    *extra_columns - столбцы из исходного датасета, которые просто подтянутся в конце к датасету полученному через LLM
+    save_every - чекпоинт в csv каждые n шагов
+    output_file - путь до итогового файла
+    bad_parsed_file - путь до файла, куда записываются обращения, упавшие с ошибками
+    '''
+
+    not_parsed_list = []
+    ok_results = []
+    tasks = []
+    
+    df_slice = df[[promt_column, *extra_columns]]
+
+    for _, row in df_slice.iterrows():
+        tasks.append(process_single_prompt(row[promt_column],
+                                           extra_columns,
+                                           *(row[col] for col in extra_columns)))
+
+    
+    for f in tqdm.as_completed(tasks, total = len(tasks), desc = 'Processing'):
+        res = await f
+
+        processed_res, is_ok = handle_llm_response(res)
+
+        if is_ok:
+            ok_results.append(processed_res)
+        else:
+            not_parsed_list.append(processed_res)
+
+        if len(ok_results) >= save_every:
+            print(f'добавлено успешно обработанных {len(ok_results)}')
+            save_batch_to_csv(ok_results, output_file)
+            ok_results = []
+
+        if len(not_parsed_list) >= 5:
+            print(f'добавлено обработанных с ошибкой {len(not_parsed_list)}')
+            save_batch_to_csv(not_parsed_list, bad_parsed_file)
+            not_parsed_list = []
+
+
+    # Дозаписываем остатки, которые не кратны 100
+    if ok_results:
+        save_batch_to_csv(ok_results, output_file)
+    if not_parsed_list:
+        save_batch_to_csv(not_parsed_list, bad_parsed_file)
+
+df = pd.read_csv('./data/your_file.csv',
+                 sep='|')
+                 
+await main_ckeckpointing(df,
+                         'promt_column', # ОДНА колонка на вход LLM
+                         'col1', 'col2', 'col3', 'col4', # Остальные колонки из исходного датасета, которые не отдаем LLM, но хотим видеть в итоговом датасете (например id чтобы потом по ним join-ить)
+                         save_every=500, # каждые n шагов сохраняем csv
+                         output_file='./data/results/result_llm_arest_2002.csv',  # Поменяйте путь на свой!
+                         bad_parsed_file='./data/results/not_parsed_arest_2002.csv') # Поменяйте путь на свой!
